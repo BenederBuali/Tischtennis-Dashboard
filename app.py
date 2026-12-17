@@ -13,7 +13,8 @@ import re
 import threading
 import time
 from datetime import datetime
-from flask import Flask, render_template, jsonify
+from flask import Flask, render_template, jsonify, request, Response
+import hmac
 
 # curl_cffi kann den TLS-/HTTP2-Fingerprint eines echten Chrome nachahmen.
 # Viele Bot-Schutz-Systeme blockieren 'requests' schon anhand dieses Fingerprints.
@@ -23,6 +24,9 @@ except ImportError:
     cffi_requests = None
 
 app = Flask(__name__)
+# Importierte Seiten (Liga + Spiele) können groß sein -> Formularlimits anheben
+app.config["MAX_FORM_MEMORY_SIZE"] = 20_000_000
+app.config["MAX_CONTENT_LENGTH"]   = 30_000_000
 
 # ─── Konfiguration ─────────────────────────────────────────────────────────────
 
@@ -33,10 +37,19 @@ TEAM_KÜRZEL = "SWER2"
 ENCODING    = "iso-8859-1"
 UPDATE_INTERVALL_STUNDEN = 4
 LIGA_ID_SUCHBEREICH = 30        # Wie viele IDs rund um die bekannte ID durchsuchen
-AUTO_LIGA_SUCHE = False 
+AUTO_LIGA_SUCHE = False
+
+# Cloudflare Turnstile blockiert automatische Abrufe. Daher standardmäßig KEIN
+# Auto-Scraping, sondern Import: Du bestehst die Prüfung im Browser und schickst
+# die Seiten per Lesezeichen an /import. Auto-Scraping nur mit AUTO_SCRAPE=1.
+AUTO_SCRAPE  = os.environ.get("AUTO_SCRAPE", "0") == "1"
+# Geheimes Passwort für /import (auf Render als Umgebungsvariable setzen!)
+IMPORT_TOKEN = os.environ.get("IMPORT_TOKEN", "")
 
 VERLAUF_PFAD = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                             "tt_verlauf.json")
+SNAPSHOT_PFAD = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                             "tt_snapshot.json")
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -389,6 +402,12 @@ def lade_spiele(liga_id: int = LIGA_ID_DEFAULT) -> tuple:
         for seite in range(2, gesamt + 1):
             soup2 = fetch(BASE_URL, {**params_base, "seite": seite})
             _parse_spiele_seite(soup2, alle)
+    return _spiele_trennen(alle)
+
+
+def _spiele_trennen(alle: list) -> tuple:
+    """Dedupliziert, sortiert und teilt in vergangene / künftige Spiele."""
+    jetzt = datetime.now()
     # Deduplizieren
     seen, unique = set(), []
     for s in alle:
@@ -402,6 +421,14 @@ def lade_spiele(liga_id: int = LIGA_ID_DEFAULT) -> tuple:
     for s in unique:
         del s["_dt"]
     return vergangene, kuenftige
+
+
+def lade_spiele_aus_html(htmls: list) -> tuple:
+    """Wie lade_spiele, aber aus bereits vorhandenem HTML (Import statt Download)."""
+    alle = []
+    for h in htmls:
+        _parse_spiele_seite(BeautifulSoup(h, "html.parser"), alle)
+    return _spiele_trennen(alle)
 
 # ─── Verlauf ────────────────────────────────────────────────────────────────────
 
@@ -523,46 +550,100 @@ def speichere_verlauf(verlauf, rc, siege, niederl):
 
 # ─── Cache-Updater ──────────────────────────────────────────────────────────────
 
+def speichere_snapshot():
+    """Letzten Datenstand als JSON sichern (überlebt Neustarts, solange das Dateisystem bleibt)."""
+    with _cache_lock:
+        daten = {k: _cache[k] for k in ("tabelle", "rangliste", "vergangene",
+                                        "kuenftige", "liga_id", "liga_name", "zuletzt")}
+    try:
+        with open(SNAPSHOT_PFAD, "w", encoding="utf-8") as f:
+            json.dump(daten, f, ensure_ascii=False)
+    except Exception as e:
+        print(f"Snapshot-Speicherfehler: {e}")
+
+
+def lade_snapshot():
+    if not os.path.exists(SNAPSHOT_PFAD):
+        return
+    try:
+        with open(SNAPSHOT_PFAD, "r", encoding="utf-8") as f:
+            daten = json.load(f)
+        with _cache_lock:
+            _cache.update(daten)
+            _cache["verlauf"] = lade_verlauf()
+            _cache["fehler"]  = None
+        print(f"Snapshot geladen (Stand {daten.get('zuletzt')})")
+    except Exception as e:
+        print(f"Snapshot konnte nicht geladen werden: {e}")
+
+
+def uebernehme_daten(tabelle, rangliste, vergangene, kuenftige, liga_id, liga_name=""):
+    """Gemeinsamer Teil für Auto-Scrape UND Import: Verlauf pflegen, Cache setzen, sichern."""
+    verlauf = lade_verlauf()
+    # RC-History Backfill: fehlende Spieler von RatingsCentral nachladen
+    verlauf = backfill_verlauf(verlauf, rangliste)
+    for sp in [s for s in rangliste if s["ist_swer"] and s["rc"]]:
+        verlauf = speichere_verlauf_spieler(verlauf, sp["name"], sp["rc"], sp["siege"], sp["niederl"])
+
+    with _cache_lock:
+        _cache["tabelle"]    = tabelle
+        _cache["rangliste"]  = rangliste
+        _cache["vergangene"] = vergangene
+        _cache["kuenftige"]  = kuenftige
+        _cache["verlauf"]    = verlauf
+        _cache["liga_id"]    = liga_id
+        _cache["liga_name"]  = liga_name
+        _cache["zuletzt"]    = datetime.now().strftime("%d.%m.%Y %H:%M")
+        _cache["fehler"]     = None
+    speichere_snapshot()
+
+
+def importiere_html(liga_html: str, spiele_htmls: list) -> str:
+    """Wertet im Browser geholte Seiten aus. Wirft ValueError mit lesbarer Meldung."""
+    if not liga_html.strip():
+        raise ValueError("Es wurde keine Liga-Seite übermittelt.")
+    if _ist_bot_schutz(200, liga_html) or any(_ist_bot_schutz(200, h) for h in spiele_htmls):
+        raise ValueError("Die übermittelte Seite ist noch die Sicherheitsprüfung, nicht die Liga-Seite. "
+                         "Erst die Prüfung auf oettv.xttv.at bestehen, dann nochmal klicken.")
+
+    soup      = BeautifulSoup(liga_html, "html.parser")
+    tabelle   = lade_ligatabelle(soup=soup)
+    rangliste = lade_einzelrangliste(soup=soup)
+    if not tabelle:
+        raise ValueError("In der Liga-Seite wurde keine Ligatabelle gefunden "
+                         "(falsche Seite oder geänderte Struktur).")
+
+    with _cache_lock:
+        liga_id    = _cache["liga_id"]
+        liga_name  = _cache["liga_name"]
+        vergangene = _cache["vergangene"]
+        kuenftige  = _cache["kuenftige"]
+    if spiele_htmls:
+        vergangene, kuenftige = lade_spiele_aus_html(spiele_htmls)
+
+    uebernehme_daten(tabelle, rangliste, vergangene, kuenftige, liga_id, liga_name)
+    return (f"{len(tabelle)} Teams, {len(rangliste)} Spieler, "
+            f"{len(vergangene)} gespielte und {len(kuenftige)} kommende Spiele übernommen.")
+
+
 def aktualisiere_daten():
-    global _cache
+    """Auto-Scrape (nur mit AUTO_SCRAPE=1 – wird von Turnstile meist blockiert)."""
     print(f"[{datetime.now().strftime('%H:%M:%S')}] Lade Daten von XTTV...")
     try:
-        # Aktuelle Liga-ID ermitteln (erkennt Auf-/Abstieg automatisch)
         with _cache_lock:
             bekannte_id = _cache["liga_id"]
         liga_id, liga_name = finde_aktuelle_liga_id(bekannte_id)
 
         # Liga-Seite nur EINMAL laden (Tabelle + Rangliste stehen auf derselben Seite)
         liga_soup = fetch(BASE_URL, {"lid": liga_id})
-        tabelle              = lade_ligatabelle(liga_id, liga_soup)
-        rangliste            = lade_einzelrangliste(liga_id, liga_soup)
+        tabelle   = lade_ligatabelle(liga_id, liga_soup)
+        rangliste = lade_einzelrangliste(liga_id, liga_soup)
         if not tabelle:
             raise BotSchutzFehler("Keine Ligatabelle auf der Seite gefunden – "
                                   "Bot-Schutz oder geänderte Seitenstruktur")
         vergangene, kuenftige = lade_spiele(liga_id)
-        verlauf              = lade_verlauf()
-
-        # RC-History Backfill: fehlende Spieler von RatingsCentral nachladen
-        verlauf = backfill_verlauf(verlauf, rangliste)
-
-        # Aktuellen Stand speichern
-        for sp in [s for s in rangliste if s["ist_swer"] and s["rc"]]:
-            verlauf = speichere_verlauf_spieler(verlauf, sp["name"], sp["rc"], sp["siege"], sp["niederl"])
-
-        with _cache_lock:
-            _cache["tabelle"]    = tabelle
-            _cache["rangliste"]  = rangliste
-            _cache["vergangene"] = vergangene
-            _cache["kuenftige"]  = kuenftige
-            _cache["verlauf"]    = verlauf
-            _cache["liga_id"]    = liga_id
-            _cache["liga_name"]  = liga_name
-            _cache["zuletzt"]    = datetime.now().strftime("%d.%m.%Y %H:%M")
-            _cache["fehler"]     = None
-
-        print(f"[{datetime.now().strftime('%H:%M:%S')}] Update OK – "
-              f"Liga {liga_id}, {len(tabelle)} Teams, {len(rangliste)} Spieler")
-
+        uebernehme_daten(tabelle, rangliste, vergangene, kuenftige, liga_id, liga_name)
+        print(f"[{datetime.now().strftime('%H:%M:%S')}] Update OK")
     except Exception as e:
         print(f"[{datetime.now().strftime('%H:%M:%S')}] Fehler: {e}")
         with _cache_lock:
@@ -649,6 +730,7 @@ def index():
         verlauf_siege   = verlauf_siege,
         verlauf_niederl = verlauf_niederl,
         rangliste_js    = rangliste_js,
+        scraping_aktiv  = AUTO_SCRAPE,
     )
 
 
@@ -677,6 +759,69 @@ def debug():
         lines.append(f"  {sp['datum']} {sp['zeit']}  heim='{sp['heim']}'  gast='{sp['gast']}'\n")
     lines.append("</pre>")
     return "".join(lines)
+
+BOOKMARKLET_TEMPLATE = (
+    r"javascript:(async()=>{try{"
+    r"if(location.hostname!=='oettv.xttv.at'){alert('Bitte zuerst oettv.xttv.at oeffnen und die Pruefung bestehen, dann erneut klicken.');return}"
+    r"const B='https://oettv.xttv.at/ed/index.php',L=__LID__;"
+    r"const get=async u=>{const r=await fetch(u,{credentials:'include'});return new TextDecoder('iso-8859-1').decode(await r.arrayBuffer())};"
+    r"const liga=await get(B+'?lid='+L);"
+    r"if(liga.indexOf('turnstile')>-1){alert('Pruefung noch nicht bestanden. Seite neu laden, Pruefung abwarten, nochmal klicken.');return}"
+    r"const sp=[await get(B+'?do=spiele&lid='+L+'&zeit=alle')];"
+    r"const m=sp[0].match(/Seite\s+\d+\s+von\s+(\d+)/);"
+    r"if(m){for(let i=2;i<=+m[1];i++){sp.push(await get(B+'?do=spiele&lid='+L+'&zeit=alle&seite='+i))}}"
+    r"const f=document.createElement('form');f.method='POST';f.action=__DASH__;"
+    r"const add=(n,v)=>{const i=document.createElement('input');i.type='hidden';i.name=n;i.value=v;f.appendChild(i)};"
+    r"add('token',__TOKEN__);add('liga',liga);sp.forEach(h=>add('spiele',h));"
+    r"document.body.appendChild(f);f.submit();"
+    r"}catch(e){alert('Fehler: '+e.message)}})();void 0"
+)
+
+
+def _import_seite(meldung=None, fehler=None, status=200):
+    with _cache_lock:
+        stand = _cache["zuletzt"]
+    html = render_template(
+        "import.html",
+        meldung=meldung, fehler=fehler, stand=stand, liga_id=LIGA_ID_DEFAULT,
+        token_gesetzt=bool(IMPORT_TOKEN),
+        bookmarklet_tpl=BOOKMARKLET_TEMPLATE.replace("__LID__", str(LIGA_ID_DEFAULT)),
+    )
+    return html, status
+
+
+@app.route("/import", methods=["GET", "POST"])
+def import_route():
+    if request.method == "GET":
+        return _import_seite()
+
+    if not IMPORT_TOKEN:
+        return _import_seite(fehler="Auf dem Server ist keine Umgebungsvariable IMPORT_TOKEN gesetzt. "
+                                    "Ohne sie ist der Import aus Sicherheitsgründen abgeschaltet.", status=403)
+    token = request.form.get("token", "")
+    if not hmac.compare_digest(token.encode("utf-8"), IMPORT_TOKEN.encode("utf-8")):
+        return _import_seite(fehler="Falsches Passwort (IMPORT_TOKEN).", status=403)
+
+    liga_html    = request.form.get("liga", "")
+    spiele_htmls = [h for h in request.form.getlist("spiele") if h.strip()]
+    try:
+        meldung = importiere_html(liga_html, spiele_htmls)
+    except ValueError as e:
+        return _import_seite(fehler=str(e), status=400)
+    except Exception as e:
+        return _import_seite(fehler=f"Unerwarteter Fehler beim Auswerten: {e}", status=500)
+    return _import_seite(meldung=meldung)
+
+
+@app.route("/snapshot.json")
+def snapshot_download():
+    """Aktuellen Datenstand herunterladen (z. B. um ihn ins Repo zu legen)."""
+    with _cache_lock:
+        daten = {k: _cache[k] for k in ("tabelle", "rangliste", "vergangene",
+                                        "kuenftige", "liga_id", "liga_name", "zuletzt")}
+    return Response(json.dumps(daten, ensure_ascii=False), mimetype="application/json",
+                    headers={"Content-Disposition": "attachment; filename=tt_snapshot.json"})
+
 
 @app.route("/debug/fetch")
 def debug_fetch():
@@ -711,11 +856,16 @@ _thread_lock = threading.Lock()
 def starte_hintergrund_thread():
     """Thread einmalig starten – thread-safe."""
     global _thread_gestartet
+    if not AUTO_SCRAPE:
+        return
     with _thread_lock:
         if not _thread_gestartet:
             _thread_gestartet = True
             t = threading.Thread(target=hintergrund_updater, daemon=True)
             t.start()
+
+
+lade_snapshot()   # Letzten Stand beim Start wiederherstellen (auch unter gunicorn)
 
 
 @app.before_request

@@ -223,6 +223,7 @@
       {% endfor %}
     </select>
     <div class="update-time">Stand: {{ zuletzt }} Uhr</div>
+    <a class="refresh-btn" href="/import" style="text-decoration:none;">⇪ Daten importieren</a>
     <button class="refresh-btn" onclick="zeigeLoader('Daten werden aktualisiert…'); location.reload()">↻ Aktualisieren</button>
   </div>
 </header>
@@ -235,6 +236,13 @@
   <div class="status-page-title" style="color:var(--red);">Fehler beim Laden</div>
   <div class="status-page-msg">{{ fehler }}<br><br>XTTV ist möglicherweise nicht erreichbar. Bitte versuche es in einigen Minuten erneut.</div>
   <button class="status-page-btn" onclick="zeigeLoader('Wird neu geladen…'); location.reload()">↻ Erneut versuchen</button>
+</div>
+{% elif not tabelle and not scraping_aktiv %}
+<div class="status-page">
+  <div class="status-page-icon">📥</div>
+  <div class="status-page-title" style="color:var(--accent);">Noch keine Daten</div>
+  <div class="status-page-msg">XTTV schützt seine Seite mit einer Sicherheitsprüfung, deshalb kann der Server die Daten nicht selbst abrufen.<br>Importiere sie einmal über deinen Browser.</div>
+  <a class="status-page-btn" href="/import" style="text-decoration:none;display:inline-block;">⇪ Daten importieren</a>
 </div>
 {% elif not tabelle %}
 <div class="status-page">

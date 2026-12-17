@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Daten importieren – TT Dashboard</title>
+<style>
+  :root { --bg:#0f1117; --card:#171a23; --border:#262b3a; --text:#e5e7eb;
+          --muted:#8b93a7; --accent:#3b8be0; --green:#4ade80; --red:#f87171; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text);
+         font-family: -apple-system, "Segoe UI", Roboto, sans-serif; line-height:1.55; }
+  .wrap { max-width: 820px; margin: 0 auto; padding: 24px 16px 60px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  h2 { font-size: 16px; margin: 0 0 10px; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:12px;
+          padding:18px; margin-top:16px; }
+  .muted { color: var(--muted); font-size: 13px; }
+  a { color: var(--accent); }
+  input[type=password], input[type=text], textarea {
+    width:100%; background:var(--bg); color:var(--text); border:1px solid var(--border);
+    border-radius:8px; padding:9px 10px; font: 13px/1.4 ui-monospace, Consolas, monospace; }
+  textarea { height: 110px; }
+  label { display:block; font-size:13px; margin: 12px 0 4px; color: var(--muted); }
+  button, .bm { background: var(--accent); color:#fff; border:0; border-radius:8px;
+          padding:9px 16px; font-size:14px; font-weight:600; cursor:pointer; text-decoration:none;
+          display:inline-block; }
+  .bm { cursor: grab; }
+  .ok  { border-color: var(--green); color: var(--green); }
+  .err { border-color: var(--red);   color: var(--red); }
+  ol { padding-left: 20px; margin: 8px 0; }
+  li { margin: 4px 0; }
+  details summary { cursor:pointer; color: var(--accent); }
+  code { background: var(--bg); padding: 1px 5px; border-radius: 4px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>⇪ Daten importieren</h1>
+  <div class="muted">Aktueller Stand im Dashboard: {{ stand or 'noch keine Daten' }} · <a href="/">zurück zum Dashboard</a></div>
+
+  {% if meldung %}<div class="card ok">✔ {{ meldung }} <a href="/">Zum Dashboard →</a></div>{% endif %}
+  {% if fehler %}<div class="card err">⚠ {{ fehler }}</div>{% endif %}
+  {% if not token_gesetzt %}
+  <div class="card err">
+    Auf dem Server ist <code>IMPORT_TOKEN</code> nicht gesetzt, der Import ist deshalb abgeschaltet.
+    Setze auf Render unter <b>Environment</b> eine Variable <code>IMPORT_TOKEN</code> mit einem langen,
+    zufälligen Passwort und warte, bis neu deployt ist.
+  </div>
+  {% endif %}
+
+  <div class="card">
+    <h2>Passwort</h2>
+    <div class="muted">Das ist der Wert von <code>IMPORT_TOKEN</code> auf Render. Er verhindert, dass Fremde deine Daten überschreiben. Er wird nur in deinem Browser gemerkt.</div>
+    <input type="password" id="tokenA" class="tokenfeld" placeholder="IMPORT_TOKEN" autocomplete="off">
+  </div>
+
+  <div class="card">
+    <h2>Weg 1: Lesezeichen (ein Klick)</h2>
+    <ol>
+      <li>Passwort oben eintragen. Danach diesen Button <b>in die Lesezeichenleiste ziehen</b>:<br><br>
+        <a class="bm" id="bookmarklet" href="#" onclick="return false;">TT-Daten senden</a></li>
+      <li>Öffne <a href="https://oettv.xttv.at/ed/index.php?lid={{ liga_id }}" target="_blank" rel="noopener">oettv.xttv.at</a> und bestehe die Sicherheitsprüfung, bis die Liga-Seite sichtbar ist.</li>
+      <li>Klicke dort auf das Lesezeichen. Es holt Liga- und Spielseiten in deinem Browser und schickt sie hierher.</li>
+    </ol>
+    <details>
+      <summary>Lesezeichenleiste geht nicht? Code in die Konsole einfügen</summary>
+      <div class="muted" style="margin:8px 0;">Auf der XTTV-Seite <code>F12</code> → Reiter <b>Konsole</b>, den Code einfügen und Enter. Chrome verlangt davor evtl. einmal <code>allow pasting</code>.</div>
+      <textarea id="konsolencode" readonly onclick="this.select()"></textarea>
+    </details>
+  </div>
+
+  <div class="card">
+    <h2>Weg 2: Manuell einfügen (falls das Lesezeichen blockiert wird)</h2>
+    <ol>
+      <li>Auf der XTTV-Liga-Seite <code>Strg+U</code> (Quelltext), <code>Strg+A</code>, <code>Strg+C</code> und unten bei „Liga-Seite“ einfügen.</li>
+      <li>Optional dasselbe für die Spieltermine-Seite (alle Seiten hintereinander einfügen).</li>
+    </ol>
+    <form method="POST" action="/import">
+      <label>Passwort</label>
+      <input type="password" name="token" class="tokenfeld" autocomplete="off">
+      <label>Quelltext der Liga-Seite</label>
+      <textarea name="liga"></textarea>
+      <label>Quelltext der Spieltermine-Seite(n) (optional)</label>
+      <textarea name="spiele"></textarea>
+      <p><button type="submit">Importieren</button></p>
+    </form>
+  </div>
+
+  <div class="card muted">
+    Hinweis zu Render (Gratis-Tarif): Das Dateisystem wird beim Einschlafen zurückgesetzt, importierte Daten
+    können dann verloren gehen. Lade nach einem Import <a href="/snapshot.json">snapshot.json</a> herunter und
+    lege sie als <code>tt_snapshot.json</code> ins GitHub-Repo. Sie wird beim Start automatisch geladen.
+  </div>
+</div>
+
+<script>
+  const TPL = {{ bookmarklet_tpl|tojson }};
+  const felder = document.querySelectorAll('.tokenfeld');
+  const link = document.getElementById('bookmarklet');
+  const konsole = document.getElementById('konsolencode');
+
+  function baue() {
+    const token = felder[0].value;
+    const code = TPL
+      .replace('__DASH__', () => JSON.stringify(location.origin + '/import'))
+      .replace('__TOKEN__', () => JSON.stringify(token));
+    link.href = code;
+    // Für die Konsole ohne "javascript:"-Präfix
+    konsole.value = code.replace(/^javascript:/, '');
+  }
+
+  felder.forEach(f => f.addEventListener('input', () => {
+    felder.forEach(g => { if (g !== f) g.value = f.value; });
+    try { localStorage.setItem('ttImportToken', f.value); } catch (e) {}
+    baue();
+  }));
+
+  try {
+    const gespeichert = localStorage.getItem('ttImportToken');
+    if (gespeichert) felder.forEach(f => f.value = gespeichert);
+  } catch (e) {}
+  baue();
+</script>
+</body>
+</html>

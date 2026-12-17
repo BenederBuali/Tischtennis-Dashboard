@@ -15,6 +15,13 @@ import time
 from datetime import datetime
 from flask import Flask, render_template, jsonify
 
+# curl_cffi kann den TLS-/HTTP2-Fingerprint eines echten Chrome nachahmen.
+# Viele Bot-Schutz-Systeme blockieren 'requests' schon anhand dieses Fingerprints.
+try:
+    from curl_cffi import requests as cffi_requests
+except ImportError:
+    cffi_requests = None
+
 app = Flask(__name__)
 
 # ─── Konfiguration ─────────────────────────────────────────────────────────────
@@ -34,8 +41,19 @@ VERLAUF_PFAD = os.path.join(os.path.dirname(os.path.abspath(__file__)),
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                   "AppleWebKit/537.36 (KHTML, like Gecko) "
-                  "Chrome/122.0.0.0 Safari/537.36"
+                  "Chrome/131.0.0.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,"
+              "image/avif,image/webp,*/*;q=0.8",
+    "Accept-Language": "de-AT,de;q=0.9,en;q=0.8",
+    "Accept-Encoding": "gzip, deflate",
+    "Upgrade-Insecure-Requests": "1",
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "none",
+    "Sec-Fetch-User": "?1",
 }
+
+MIN_ABSTAND_SEKUNDEN = 1.0      # Pause zwischen Requests (wirkt weniger bot-artig)
 
 # ─── Globaler Daten-Cache ───────────────────────────────────────────────────────
 
@@ -54,10 +72,63 @@ _cache_lock = threading.Lock()
 
 # ─── Scraping-Hilfsfunktionen ──────────────────────────────────────────────────
 
+class BotSchutzFehler(Exception):
+    """Die Seite hat statt der Daten eine Bot-Prüfung/Sperrseite geliefert."""
+
+
+_session = requests.Session()
+_session.headers.update(HEADERS)
+_letzter_request = 0.0
+_fetch_lock = threading.Lock()
+
+BOT_MARKER = (
+    "just a moment", "cf-chl", "challenge-platform", "cf-turnstile",
+    "captcha", "verify you are human", "are you a robot", "ddos-guard",
+    "access denied", "enable javascript and cookies", "attention required",
+)
+
+
+def _ist_bot_schutz(status: int, text: str) -> bool:
+    if status in (403, 429, 503):
+        return True
+    probe = text[:6000].lower()
+    return any(m in probe for m in BOT_MARKER)
+
+
+def _http_get(url: str, params: dict = None):
+    """
+    Versucht zuerst normal (requests + Session, behält Cookies), und bei einer
+    Bot-Sperre nochmal mit Chrome-TLS-Fingerprint (curl_cffi).
+    Gibt (status, text) zurück.
+    """
+    r = _session.get(url, params=params, timeout=20, headers={"Referer": url})
+    text = r.content.decode(ENCODING, errors="replace")
+    if not _ist_bot_schutz(r.status_code, text):
+        return r.status_code, text
+
+    if cffi_requests is not None:
+        print(f"  Bot-Schutz erkannt (HTTP {r.status_code}) – versuche Chrome-Impersonation")
+        r2 = cffi_requests.get(url, params=params, impersonate="chrome",
+                               timeout=20, headers={"Accept-Language": "de-AT,de;q=0.9"})
+        text2 = r2.content.decode(ENCODING, errors="replace")
+        return r2.status_code, text2
+
+    return r.status_code, text
+
+
 def fetch(url: str, params: dict = None) -> BeautifulSoup:
-    r = requests.get(url, params=params, headers=HEADERS, timeout=15)
-    r.encoding = ENCODING
-    return BeautifulSoup(r.text, "html.parser")
+    global _letzter_request
+    with _fetch_lock:
+        wartezeit = MIN_ABSTAND_SEKUNDEN - (time.time() - _letzter_request)
+        if wartezeit > 0:
+            time.sleep(wartezeit)
+        status, text = _http_get(url, params)
+        _letzter_request = time.time()
+
+    if _ist_bot_schutz(status, text):
+        auszug = re.sub(r"\s+", " ", BeautifulSoup(text, "html.parser").get_text(" ", strip=True))[:200]
+        raise BotSchutzFehler(f"Bot-Schutz blockiert den Zugriff (HTTP {status}): {auszug}")
+    return BeautifulSoup(text, "html.parser")
 
 def safe_text(el) -> str:
     if el is None:
@@ -120,7 +191,7 @@ def finde_aktuelle_liga_id(bekannte_id: int) -> tuple:
     return bekannte_id, ""
 
 
-def lade_ligatabelle(liga_id: int = LIGA_ID_DEFAULT) -> list:
+def lade_ligatabelle(liga_id: int = LIGA_ID_DEFAULT, soup=None) -> list:
     """
     Mannschaftstabelle scrapen.
     XTTV-Struktur (15 Zellen pro Teamzeile, keine Links in der Zeile):
@@ -133,7 +204,8 @@ def lade_ligatabelle(liga_id: int = LIGA_ID_DEFAULT) -> list:
       td[11] Sz-V+  td[12] ":"  td[13] Sz-V-
       td[14] P
     """
-    soup = fetch(BASE_URL, {"lid": liga_id})
+    if soup is None:
+        soup = fetch(BASE_URL, {"lid": liga_id})
     tabelle = []
 
     for row in soup.find_all("tr"):
@@ -175,7 +247,7 @@ def lade_ligatabelle(liga_id: int = LIGA_ID_DEFAULT) -> list:
 
     return sorted(tabelle, key=lambda x: x["rang"])
 
-def lade_einzelrangliste(liga_id: int = LIGA_ID_DEFAULT) -> list:
+def lade_einzelrangliste(liga_id: int = LIGA_ID_DEFAULT, soup=None) -> list:
     """
     Einzelrangliste scrapen – gewertete UND nicht-gewertete Spieler.
 
@@ -185,7 +257,8 @@ def lade_einzelrangliste(liga_id: int = LIGA_ID_DEFAULT) -> list:
     - Nicht-gewertete:   1. TD ist LEER oder enthält kein Rang-Muster,
                          aber Zeile hat trotzdem einen spid= Link
     """
-    soup = fetch(BASE_URL, {"lid": liga_id})
+    if soup is None:
+        soup = fetch(BASE_URL, {"lid": liga_id})
     spieler = []
     rang_fake = 9000  # Für nicht-gewertete: hoher Fake-Rang zum Sortieren
 
@@ -459,8 +532,13 @@ def aktualisiere_daten():
             bekannte_id = _cache["liga_id"]
         liga_id, liga_name = finde_aktuelle_liga_id(bekannte_id)
 
-        tabelle              = lade_ligatabelle(liga_id)
-        rangliste            = lade_einzelrangliste(liga_id)
+        # Liga-Seite nur EINMAL laden (Tabelle + Rangliste stehen auf derselben Seite)
+        liga_soup = fetch(BASE_URL, {"lid": liga_id})
+        tabelle              = lade_ligatabelle(liga_id, liga_soup)
+        rangliste            = lade_einzelrangliste(liga_id, liga_soup)
+        if not tabelle:
+            raise BotSchutzFehler("Keine Ligatabelle auf der Seite gefunden – "
+                                  "Bot-Schutz oder geänderte Seitenstruktur")
         vergangene, kuenftige = lade_spiele(liga_id)
         verlauf              = lade_verlauf()
 
@@ -599,6 +677,19 @@ def debug():
         lines.append(f"  {sp['datum']} {sp['zeit']}  heim='{sp['heim']}'  gast='{sp['gast']}'\n")
     lines.append("</pre>")
     return "".join(lines)
+
+@app.route("/debug/fetch")
+def debug_fetch():
+    """Zeigt, was der Server von XTTV wirklich zurückbekommt (Status + Anfang der Seite)."""
+    import html
+    try:
+        status, text = _http_get(BASE_URL, {"lid": LIGA_ID_DEFAULT})
+    except Exception as e:
+        return f"<pre>Request-Fehler: {html.escape(str(e))}</pre>", 500
+    info = (f"HTTP {status}\nBot-Schutz erkannt: {_ist_bot_schutz(status, text)}\n"
+            f"curl_cffi verfügbar: {cffi_requests is not None}\nLänge: {len(text)} Zeichen\n\n")
+    return "<pre style='white-space:pre-wrap'>" + html.escape(info + text[:3000]) + "</pre>"
+
 
 @app.route("/api/status")
 def status():

@@ -620,6 +620,8 @@ const alleRangliste = {{ rangliste_js|safe }};
 let barChartObj = null;
 
 function renderSpielerKarten(kuerzel) {
+  // Im Lade-/Fehlerzustand rendert Jinja diese Elemente gar nicht -> nichts tun
+  if (!document.getElementById('spielerGrid')) return;
   const basis = (kuerzel || '').replace(/\d+$/, '').toUpperCase();
   const spieler = basis
     ? alleRangliste.filter(s => s.verein.toUpperCase() === basis)
